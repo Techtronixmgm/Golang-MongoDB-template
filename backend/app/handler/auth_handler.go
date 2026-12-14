@@ -157,6 +157,15 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		&req,
 	)
 	if err != nil {
+		// Account rate limit exceeded.
+		if errors.Is(err, apperrors.ErrRateLimited) {
+			c.Header("Retry-After", "60")
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error": "too many requests",
+			})
+			return
+		}
+
 		if errors.Is(err, apperrors.ErrInvalidCredentials) {
 			c.JSON(http.StatusUnauthorized, gin.H{
 				"error": "invalid credentials",

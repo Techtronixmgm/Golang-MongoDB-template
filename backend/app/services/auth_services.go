@@ -4,6 +4,8 @@ import (
 	"basic-app/apperrors"
 	"basic-app/auth"
 	"basic-app/config"
+	"crypto/sha256"
+	"encoding/hex"
 
 	"basic-app/dto"
 	"basic-app/models"
@@ -18,12 +20,17 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+type LoginRateLimiter interface {
+	Allow(key string) (bool, time.Duration)
+}
+
 type AuthService struct {
 	userRepository         repository.UserRepository
 	refreshTokenRepository repository.RefreshTokenRepository
 	settingsService        *SettingsService
 	totpService            *TOTPService
 	config                 config.Config
+	loginAccountLimiter    LoginRateLimiter
 }
 
 func NewAuthService(
@@ -31,6 +38,7 @@ func NewAuthService(
 	refreshTokenRepository repository.RefreshTokenRepository,
 	settingsService *SettingsService,
 	totpService *TOTPService,
+	loginAccountLimiter LoginRateLimiter,
 	cfg config.Config,
 ) *AuthService {
 	return &AuthService{
@@ -38,6 +46,7 @@ func NewAuthService(
 		refreshTokenRepository: refreshTokenRepository,
 		settingsService:        settingsService,
 		totpService:            totpService,
+		loginAccountLimiter:    loginAccountLimiter,
 		config:                 cfg,
 	}
 }
@@ -241,6 +250,29 @@ func (s *AuthService) Login(
 		ctx,
 		identifier,
 	)
+
+	// Apply account-based rate limiting.
+	if s.loginAccountLimiter != nil {
+		var accountKey string
+
+		if err == nil {
+			// All identifiers belonging to the same user
+			// share one rate-limit counter.
+			accountKey = "user:" + user.ID.Hex()
+		} else if errors.Is(err, apperrors.ErrUserNotFound) {
+			// Unknown identifiers get independent counters.
+			hash := sha256.Sum256([]byte(identifier))
+			accountKey = "unknown:" + hex.EncodeToString(hash[:])
+		} else {
+			return nil, err
+		}
+
+		allowed, _ := s.loginAccountLimiter.Allow(accountKey)
+
+		if !allowed {
+			return nil, apperrors.ErrRateLimited
+		}
+	}
 
 	if err != nil {
 		if errors.Is(err, apperrors.ErrUserNotFound) {
@@ -600,4 +632,10 @@ func (s *AuthService) getTOTPEncryptionService() (
 	return NewTOTPEncryptionService(
 		s.config.TOTPEncryptionKey,
 	)
+}
+
+func (s *AuthService) SetLoginAccountLimiter(
+	limiter LoginRateLimiter,
+) {
+	s.loginAccountLimiter = limiter
 }

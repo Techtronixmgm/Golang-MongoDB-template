@@ -82,11 +82,18 @@ func NewRouter(
 	totpService := services.NewTOTPService(cfg.TOTPIssuer)
 	refreshTokenRepository := mongorepo.NewRefreshTokenRepository(database)
 
+	// Account-based login rate limiter.
+	loginAccountLimiter := middleware.NewRateLimiter(
+		5,
+		time.Minute,
+	)
+
 	authService := services.NewAuthService(
 		userRepository,
 		refreshTokenRepository,
 		settingsService,
 		totpService,
+		loginAccountLimiter,
 		cfg,
 	)
 
@@ -211,11 +218,6 @@ func NewRouter(
 			time.Minute,
 		)
 
-		loginAccountLimiter := middleware.NewRateLimiter(
-			5,
-			time.Minute,
-		)
-
 		// Authenticated 2FA rate limiters.
 
 		twoFactorSetupLimiter := middleware.NewRateLimiter(
@@ -254,7 +256,6 @@ func NewRouter(
 		authRoutes.POST(
 			"/login",
 			loginIPLimiter.Middleware(middleware.RateLimitKeyByIP),
-			loginAccountLimiter.Middleware(middleware.RateLimitKeyByAccount),
 			authHandler.Login,
 		)
 

@@ -50,20 +50,6 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 	}
 }
 
-func (r *RateLimiter) cleanupExpiredEntries(now time.Time) {
-	if now.Sub(r.lastCleanup) < r.cleanupInterval {
-		return
-	}
-
-	for key, entry := range r.entries {
-		if !now.Before(entry.expiresAt) {
-			delete(r.entries, key)
-		}
-	}
-
-	r.lastCleanup = now
-}
-
 func (r *RateLimiter) Middleware(
 	keyFunc func(*gin.Context) string,
 ) gin.HandlerFunc {
@@ -77,47 +63,24 @@ func (r *RateLimiter) Middleware(
 			return
 		}
 
-		now := time.Now()
+		allowed, retryAfter := r.Allow(key)
 
-		r.mu.Lock()
-
-		r.cleanupExpiredEntries(now)
-
-		entry, exists := r.entries[key]
-
-		if !exists || !now.Before(entry.expiresAt) {
-			entry = rateLimitEntry{
-				count:     0,
-				expiresAt: now.Add(r.window),
+		if !allowed {
+			seconds := int(retryAfter.Seconds())
+			if retryAfter%time.Second != 0 {
+				seconds++
 			}
-		}
-
-		entry.count++
-
-		r.entries[key] = entry
-
-		if entry.count > r.limit {
-			retryAfter := int(entry.expiresAt.Sub(now).Seconds())
-
-			if entry.expiresAt.Sub(now)%time.Second != 0 {
-				retryAfter++
+			if seconds < 1 {
+				seconds = 1
 			}
 
-			if retryAfter < 1 {
-				retryAfter = 1
-			}
-
-			r.mu.Unlock()
-
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+			c.Header("Retry-After", strconv.Itoa(seconds))
 
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 				"error": "too many requests",
 			})
 			return
 		}
-
-		r.mu.Unlock()
 
 		c.Next()
 	}
@@ -135,22 +98,6 @@ func RateLimitKeyByUserID(c *gin.Context) string {
 	}
 
 	return "user:" + userID
-}
-
-func CombinedRateLimit(
-	limiters ...gin.HandlerFunc,
-) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		for _, limiter := range limiters {
-			limiter(c)
-
-			if c.IsAborted() {
-				return
-			}
-		}
-
-		c.Next()
-	}
 }
 
 func RateLimitKeyByAccount(c *gin.Context) string {
@@ -181,4 +128,51 @@ func RateLimitKeyByAccount(c *gin.Context) string {
 	}
 
 	return "account:" + identifier
+}
+
+// Allow checks whether a key is within its rate limit.
+// It returns whether the request is allowed and the retry duration.
+func (r *RateLimiter) Allow(
+	key string,
+) (bool, time.Duration) {
+	if key == "" {
+		return false, 0
+	}
+
+	now := time.Now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Periodically remove expired entries.
+	if now.Sub(r.lastCleanup) >= r.cleanupInterval {
+		for entryKey, entry := range r.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(r.entries, entryKey)
+			}
+		}
+
+		r.lastCleanup = now
+	}
+
+	entry, exists := r.entries[key]
+
+	if !exists || !now.Before(entry.expiresAt) {
+		entry = rateLimitEntry{
+			count:     0,
+			expiresAt: now.Add(r.window),
+		}
+	}
+
+	entry.count++
+
+	r.entries[key] = entry
+
+	if entry.count > r.limit {
+		retryAfter := time.Until(entry.expiresAt)
+
+		return false, retryAfter
+	}
+
+	return true, 0
 }
