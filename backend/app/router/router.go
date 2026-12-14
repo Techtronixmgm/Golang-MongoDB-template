@@ -9,7 +9,6 @@ import (
 	mongorepo "basic-app/repository/mongo"
 	"basic-app/services"
 	"context"
-	"log"
 	"net/http"
 	"time"
 
@@ -23,7 +22,7 @@ func NewRouter(
 	database *mongo.Database,
 	cfg config.Config,
 ) *gin.Engine {
-	r := gin.Default()
+	r := gin.New()
 
 	// -------------------------------------------------------------
 	// CORS Configuration
@@ -90,18 +89,6 @@ func NewRouter(
 		totpService,
 		cfg,
 	)
-
-	// Initialize application settings.
-	settingsCtx, cancel := context.WithTimeout(
-		context.Background(),
-		10*time.Second,
-	)
-	defer cancel()
-
-	if err := settingsRepository.EnsureDefaults(settingsCtx); err != nil {
-		log.Printf("failed to initialize application settings: %v", err)
-		panic(err)
-	}
 
 	// ------------------------------------------------------------------
 	// Refresh token callback
@@ -207,10 +194,10 @@ func NewRouter(
 
 	authRoutes := r.Group("/api/v1/auth")
 	{
-		// Rate limiter config
+		// Public rate limiters.
 
-		loginLimiter := middleware.NewRateLimiter(
-			5,
+		loginIPLimiter := middleware.NewRateLimiter(
+			10,
 			time.Minute,
 		)
 
@@ -224,12 +211,40 @@ func NewRouter(
 			time.Minute,
 		)
 
-		twoFactorLimiter := middleware.NewRateLimiter(
+		loginAccountLimiter := middleware.NewRateLimiter(
 			5,
 			time.Minute,
 		)
 
-		// Public
+		// Authenticated 2FA rate limiters.
+
+		twoFactorSetupLimiter := middleware.NewRateLimiter(
+			5,
+			time.Minute,
+		)
+
+		twoFactorVerifySetupLimiter := middleware.NewRateLimiter(
+			5,
+			time.Minute,
+		)
+
+		twoFactorDisableLimiter := middleware.NewRateLimiter(
+			5,
+			time.Minute,
+		)
+
+		backupCodesLimiter := middleware.NewRateLimiter(
+			3,
+			time.Minute,
+		)
+
+		twoFactorLoginLimiter := middleware.NewRateLimiter(
+			5,
+			time.Minute,
+		)
+
+		// Public routes.
+
 		authRoutes.POST(
 			"/register",
 			registerLimiter.Middleware(middleware.RateLimitKeyByIP),
@@ -238,7 +253,8 @@ func NewRouter(
 
 		authRoutes.POST(
 			"/login",
-			loginLimiter.Middleware(middleware.RateLimitKeyByIP),
+			loginIPLimiter.Middleware(middleware.RateLimitKeyByIP),
+			loginAccountLimiter.Middleware(middleware.RateLimitKeyByAccount),
 			authHandler.Login,
 		)
 
@@ -250,11 +266,12 @@ func NewRouter(
 
 		authRoutes.POST(
 			"/2fa/verify-login",
-			twoFactorLimiter.Middleware(middleware.RateLimitKeyByIP),
+			twoFactorLoginLimiter.Middleware(middleware.RateLimitKeyByIP),
 			authHandler.VerifyTwoFactorLogin,
 		)
 
-		// Authenticated
+		// Authenticated routes.
+
 		protected := authRoutes.Group("")
 		protected.Use(authMiddleware)
 
@@ -264,28 +281,29 @@ func NewRouter(
 		protected.PATCH("/me/image", userHandler.UpdateProfilePic)
 		protected.GET("/me", userHandler.Me)
 
-		// 2FA setup
+		// 2FA management.
+
 		protected.POST(
 			"/2fa/setup",
-			twoFactorLimiter.Middleware(middleware.RateLimitKeyByUserID),
+			twoFactorSetupLimiter.Middleware(middleware.RateLimitKeyByUserID),
 			authHandler.StartTwoFactorSetup,
 		)
 
 		protected.POST(
 			"/2fa/verify-setup",
-			twoFactorLimiter.Middleware(middleware.RateLimitKeyByUserID),
+			twoFactorVerifySetupLimiter.Middleware(middleware.RateLimitKeyByUserID),
 			authHandler.VerifyTwoFactorSetup,
 		)
 
 		protected.POST(
 			"/2fa/disable",
-			twoFactorLimiter.Middleware(middleware.RateLimitKeyByUserID),
+			twoFactorDisableLimiter.Middleware(middleware.RateLimitKeyByUserID),
 			authHandler.DisableTwoFactor,
 		)
 
 		protected.POST(
 			"/2fa/backup-codes/regenerate",
-			twoFactorLimiter.Middleware(middleware.RateLimitKeyByUserID),
+			backupCodesLimiter.Middleware(middleware.RateLimitKeyByUserID),
 			authHandler.RegenerateBackupCodes,
 		)
 	}

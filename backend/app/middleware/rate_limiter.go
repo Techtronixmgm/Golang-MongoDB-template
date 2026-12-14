@@ -1,8 +1,12 @@
 package middleware
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,26 +19,61 @@ type rateLimitEntry struct {
 }
 
 type RateLimiter struct {
-	mu      sync.Mutex
-	entries map[string]rateLimitEntry
-	limit   int
-	window  time.Duration
+	mu              sync.Mutex
+	entries         map[string]rateLimitEntry
+	limit           int
+	window          time.Duration
+	lastCleanup     time.Time
+	cleanupInterval time.Duration
 }
 
 func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
+	if limit <= 0 {
+		panic("rate limiter: limit must be greater than zero")
+	}
+
+	if window <= 0 {
+		panic("rate limiter: window must be greater than zero")
+	}
+
+	cleanupInterval := window / 2
+	if cleanupInterval < time.Second {
+		cleanupInterval = time.Second
+	}
+
 	return &RateLimiter{
-		entries: make(map[string]rateLimitEntry),
-		limit:   limit,
-		window:  window,
+		entries:         make(map[string]rateLimitEntry),
+		limit:           limit,
+		window:          window,
+		lastCleanup:     time.Now(),
+		cleanupInterval: cleanupInterval,
 	}
 }
 
-func (r *RateLimiter) Middleware(keyFunc func(*gin.Context) string) gin.HandlerFunc {
+func (r *RateLimiter) cleanupExpiredEntries(now time.Time) {
+	if now.Sub(r.lastCleanup) < r.cleanupInterval {
+		return
+	}
+
+	for key, entry := range r.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(r.entries, key)
+		}
+	}
+
+	r.lastCleanup = now
+}
+
+func (r *RateLimiter) Middleware(
+	keyFunc func(*gin.Context) string,
+) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		key := keyFunc(c)
 
 		if key == "" {
-			c.Next()
+			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{
+				"error": "unable to determine rate limit key",
+			})
 			return
 		}
 
@@ -42,9 +81,11 @@ func (r *RateLimiter) Middleware(keyFunc func(*gin.Context) string) gin.HandlerF
 
 		r.mu.Lock()
 
+		r.cleanupExpiredEntries(now)
+
 		entry, exists := r.entries[key]
 
-		if !exists || now.After(entry.expiresAt) {
+		if !exists || !now.Before(entry.expiresAt) {
 			entry = rateLimitEntry{
 				count:     0,
 				expiresAt: now.Add(r.window),
@@ -53,22 +94,22 @@ func (r *RateLimiter) Middleware(keyFunc func(*gin.Context) string) gin.HandlerF
 
 		entry.count++
 
+		r.entries[key] = entry
+
 		if entry.count > r.limit {
-			retryAfter := int(
-				time.Until(entry.expiresAt).Seconds(),
-			)
+			retryAfter := int(entry.expiresAt.Sub(now).Seconds())
+
+			if entry.expiresAt.Sub(now)%time.Second != 0 {
+				retryAfter++
+			}
 
 			if retryAfter < 1 {
 				retryAfter = 1
 			}
 
-			r.entries[key] = entry
 			r.mu.Unlock()
 
-			c.Header(
-				"Retry-After",
-				strconv.Itoa(retryAfter),
-			)
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
 
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 				"error": "too many requests",
@@ -76,7 +117,6 @@ func (r *RateLimiter) Middleware(keyFunc func(*gin.Context) string) gin.HandlerF
 			return
 		}
 
-		r.entries[key] = entry
 		r.mu.Unlock()
 
 		c.Next()
@@ -84,9 +124,61 @@ func (r *RateLimiter) Middleware(keyFunc func(*gin.Context) string) gin.HandlerF
 }
 
 func RateLimitKeyByIP(c *gin.Context) string {
-	return c.ClientIP()
+	return "ip:" + c.ClientIP()
 }
 
 func RateLimitKeyByUserID(c *gin.Context) string {
-	return c.GetString("userID")
+	userID := c.GetString("userID")
+
+	if userID == "" {
+		return ""
+	}
+
+	return "user:" + userID
+}
+
+func CombinedRateLimit(
+	limiters ...gin.HandlerFunc,
+) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		for _, limiter := range limiters {
+			limiter(c)
+
+			if c.IsAborted() {
+				return
+			}
+		}
+
+		c.Next()
+	}
+}
+
+func RateLimitKeyByAccount(c *gin.Context) string {
+	if c.Request.Body == nil {
+		return ""
+	}
+
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return ""
+	}
+
+	// Restore the request body for the actual login handler.
+	c.Request.Body = io.NopCloser(bytes.NewBuffer(body))
+
+	var request struct {
+		Identifier string `json:"identifier"`
+	}
+
+	if err := json.Unmarshal(body, &request); err != nil {
+		return ""
+	}
+
+	identifier := strings.ToLower(strings.TrimSpace(request.Identifier))
+
+	if identifier == "" {
+		return "account-fallback:" + c.ClientIP()
+	}
+
+	return "account:" + identifier
 }
