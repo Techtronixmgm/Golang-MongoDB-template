@@ -246,47 +246,39 @@ func (s *AuthService) Login(
 		return nil, apperrors.ErrInvalidCredentials
 	}
 
+	// Retrieve application settings.
+	settings, err := s.settingsService.GetSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	// Find user using the supplied identifier.
 	user, err := s.userRepository.FindByLoginIdentifier(
 		ctx,
 		identifier,
 	)
 
-	// Apply account-based rate limiting.
-	if s.loginAccountLimiter != nil {
-		var accountKey string
-
-		if err == nil {
-			// All identifiers belonging to the same user
-			// share one rate-limit counter.
-			accountKey = "user:" + user.ID.Hex()
-		} else if errors.Is(err, apperrors.ErrUserNotFound) {
-			// Unknown identifiers get independent counters.
-			hash := sha256.Sum256([]byte(identifier))
-			accountKey = "unknown:" + hex.EncodeToString(hash[:])
-		} else {
-			return nil, err
-		}
-
-		allowed, _ := s.loginAccountLimiter.Allow(accountKey)
-
-		if !allowed {
-			return nil, apperrors.ErrRateLimited
-		}
-	}
-
 	if err != nil {
 		if errors.Is(err, apperrors.ErrUserNotFound) {
+			// Preserve existing unknown-identifier rate limiting.
+			if s.loginAccountLimiter != nil {
+				hash := sha256.Sum256([]byte(identifier))
+				accountKey := "unknown:" + hex.EncodeToString(hash[:])
+
+				allowed, _ := s.loginAccountLimiter.Allow(accountKey)
+
+				if !allowed {
+					return nil, apperrors.ErrRateLimited
+				}
+			}
+
 			return nil, apperrors.ErrInvalidCredentials
 		}
 
 		return nil, err
 	}
 
-	settings, err := s.settingsService.GetSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-
+	// Determine whether the submitted identifier is enabled.
 	loginAllowed := false
 
 	switch identifier {
@@ -303,8 +295,22 @@ func (s *AuthService) Login(
 		loginAllowed = settings.LoginWithPhone
 	}
 
+	// Disabled identifiers must not affect account-level
+	// rate limiting.
 	if !loginAllowed {
 		return nil, apperrors.ErrInvalidCredentials
+	}
+
+	// Apply shared account-level rate limiting only after
+	// confirming that the submitted identifier is enabled.
+	if s.loginAccountLimiter != nil {
+		accountKey := "user:" + user.ID.Hex()
+
+		allowed, _ := s.loginAccountLimiter.Allow(accountKey)
+
+		if !allowed {
+			return nil, apperrors.ErrRateLimited
+		}
 	}
 
 	if !user.Status {
